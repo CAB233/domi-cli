@@ -4,6 +4,8 @@ Convert geosite.dat domain rules to sing-box JSON rule-set format.
 
 ## Build
 
+Requires Rust 1.88 or newer and `protoc`.
+
 ```bash
 cargo build --release
 ```
@@ -17,7 +19,7 @@ All settings are managed via a config file. Create a configuration file, such as
 ```toml
 [__config__]
 # Global settings (version, geosite source)
-# version: rule-set version (default: 2)
+# version: rule-set source format version (1-5; default: 2)
 # url: download URL (optional)
 # input: local file path (required)
 url = "https://example.com/geosite.dat"
@@ -41,7 +43,7 @@ output = "rules.json"
 #### Config Rules
 
 - `[__config__]` - Global config (only these fields: `version`, `url`, `input`)
-  - `version`: JSON output version, defaults to `2`
+  - `version`: sing-box rule-set source format version (`1`-`5`), defaults to `2`
   - `url`: download URL
   - `input`: local file path
 - Entry `url` + `input`: download before each run

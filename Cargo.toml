@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }
-domi = { version = "0.1.0-alpha.24", features = ["prost"] }
+domi = { version = "0.1.0-alpha.39", features = ["prost"] }
 prost = "0.14"
 reqwest = { version = "0.13", features = ["blocking"] }
 serde = "1.0"

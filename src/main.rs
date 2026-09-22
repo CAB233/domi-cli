@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -8,9 +8,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use domi::{
-    AttrFilter, Entries,
+    AttrFilter, Entries, Entry, FlatDomains,
     geosite::proto::{GeoSiteList, domain},
-    srs::Rule,
+    srs::{Rule, RuleSet},
 };
 use prost::Message;
 use serde::Deserialize;
@@ -56,6 +56,7 @@ struct Cli {
 /// Global config fields (only for [__config__]).
 #[derive(Debug, Default, Clone, Deserialize)]
 struct GlobalConfig {
+    /// sing-box rule-set source format version
     version: Option<u8>,
     url: Option<String>,
     input: Option<PathBuf>,
@@ -119,25 +120,18 @@ fn main() -> Result<()> {
         Some(Commands::ListAttrs(args)) => run_list_attrs(args),
         None => {
             let jobs = resolve_jobs(&cli.convert)?;
-            let mut rules_map: HashMap<String, Vec<Rule>> = HashMap::new();
+            let mut entries_map: HashMap<String, Vec<Entry>> = HashMap::new();
 
             for job in jobs.iter() {
-                let depends_rules = collect_depends_rules(&job.depends, &rules_map)?;
-                let self_rules = run_one(job.clone(), None)?;
-
-                let final_rules = match (self_rules, depends_rules) {
-                    (Some(self_r), Some(deps_r)) => merge_rules(self_r, deps_r),
-                    (Some(self_r), None) => self_r,
-                    (None, Some(deps_r)) => deps_r,
-                    (None, None) => Vec::new(),
-                };
+                let mut final_entries = collect_depends_entries(&job.depends, &entries_map)?;
+                final_entries.extend(run_one(job)?);
 
                 if let Some(name) = &job.entry_name {
-                    rules_map.insert(name.clone(), final_rules.clone());
+                    entries_map.insert(name.clone(), final_entries.clone());
                 }
 
                 if !job.internal {
-                    let json = build_rule_set_json(&final_rules, job.version)?;
+                    let json = build_rule_set_json(final_entries, job.version)?;
                     if let Some(output) = &job.output {
                         let json_with_eol = format!("{}\n", json);
                         fs::write(output, json_with_eol).with_context(|| {
@@ -153,30 +147,22 @@ fn main() -> Result<()> {
     }
 }
 
-fn collect_depends_rules(
+fn collect_depends_entries(
     depends: &[String],
-    rules_map: &HashMap<String, Vec<Rule>>,
-) -> Result<Option<Vec<Rule>>> {
-    if depends.is_empty() {
-        return Ok(None);
-    }
-
-    let mut all_rules = Vec::new();
+    entries_map: &HashMap<String, Vec<Entry>>,
+) -> Result<Vec<Entry>> {
+    let mut all_entries = Vec::new();
     for dep in depends {
-        let rules = rules_map
+        let entries = entries_map
             .get(dep)
             .with_context(|| format!("Entry `{}` not found in depends", dep))?;
-        all_rules.extend_from_slice(rules);
+        all_entries.extend_from_slice(entries);
     }
 
-    if all_rules.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(all_rules))
-    }
+    Ok(all_entries)
 }
 
-fn run_one(config: EffectiveConfig, prev_rules: Option<Vec<Rule>>) -> Result<Option<Vec<Rule>>> {
+fn run_one(config: &EffectiveConfig) -> Result<Vec<Entry>> {
     // Download geosite if both url and path are configured.
     if config.download_enabled {
         download_geosite(config.url.as_ref().unwrap(), &config.input)?;
@@ -189,95 +175,23 @@ fn run_one(config: EffectiveConfig, prev_rules: Option<Vec<Rule>>) -> Result<Opt
         GeoSiteList::decode(bytes.as_slice()).context("geosite.dat protobuf decode failed")?;
 
     let filters = parse_attr_filters(&config.attr_filters)?;
-    let mut rules = Vec::new();
+    let mut selected_entries = Vec::new();
 
     for base in &config.bases {
         let text = build_domi_text_for_base(&geosite, base)
             .with_context(|| format!("Base `{base}` not found in geosite"))?;
 
         // Use domi's flatten + AttrFilter to ensure consistent behavior.
-        let mut entries = Entries::parse(base, text.lines());
+        let entries = Entries::parse(base, text);
         let domi_filters = to_domi_filters(&filters);
         let selected = entries
             .flatten(base, domi_filters.as_deref())
             .with_context(|| format!("Base `{base}` has no available domains after filtering"))?;
 
-        rules.push(Rule::from(selected));
+        selected_entries.extend(selected.into_vec());
     }
 
-    // Multiple bases are merged into one rule by key. Use BTree* for stable output.
-    let final_rules = if let Some(prev) = prev_rules {
-        merge_rules(prev, rules)
-    } else {
-        rules
-    };
-
-    let json = build_rule_set_json(&final_rules, config.version)?;
-
-    // Output handled by main function, this just returns rules
-    if let Some(output) = &config.output {
-        let json_with_eol = format!("{}\n", json);
-        fs::write(output, json_with_eol)
-            .with_context(|| format!("Failed to write JSON file: {}", output.display()))?;
-    }
-
-    Ok(Some(final_rules))
-}
-
-/// Merge previous rules with new rules (chain processing).
-fn merge_rules(prev: Vec<Rule>, new: Vec<Rule>) -> Vec<Rule> {
-    if prev.is_empty() {
-        return new;
-    }
-    if new.is_empty() {
-        return prev;
-    }
-
-    // Merge all rules into one by combining their fields.
-    let mut merged = Rule::default();
-
-    for rules in [prev, new] {
-        for rule in rules {
-            if let Some(v) = rule.domain_suffix {
-                let existing = merged.domain_suffix.take();
-                let mut combined: Vec<Box<str>> =
-                    existing.map(|b| b.into_vec()).unwrap_or_default();
-                combined.extend(v.into_vec());
-                combined.sort();
-                combined.dedup();
-                merged.domain_suffix = Some(combined.into_boxed_slice());
-            }
-            if let Some(v) = rule.domain {
-                let existing = merged.domain.take();
-                let mut combined: Vec<Box<str>> =
-                    existing.map(|b| b.into_vec()).unwrap_or_default();
-                combined.extend(v.into_vec());
-                combined.sort();
-                combined.dedup();
-                merged.domain = Some(combined.into_boxed_slice());
-            }
-            if let Some(v) = rule.domain_keyword {
-                let existing = merged.domain_keyword.take();
-                let mut combined: Vec<Box<str>> =
-                    existing.map(|b| b.into_vec()).unwrap_or_default();
-                combined.extend(v.into_vec());
-                combined.sort();
-                combined.dedup();
-                merged.domain_keyword = Some(combined.into_boxed_slice());
-            }
-            if let Some(v) = rule.domain_regex {
-                let existing = merged.domain_regex.take();
-                let mut combined: Vec<Box<str>> =
-                    existing.map(|b| b.into_vec()).unwrap_or_default();
-                combined.extend(v.into_vec());
-                combined.sort();
-                combined.dedup();
-                merged.domain_regex = Some(combined.into_boxed_slice());
-            }
-        }
-    }
-
-    vec![merged]
+    Ok(selected_entries)
 }
 
 fn download_geosite(url: &str, path: &Path) -> Result<()> {
@@ -369,6 +283,13 @@ fn entry_to_effective(
     };
 
     let version = global.as_ref().and_then(|g| g.version).unwrap_or(2);
+    if !(1..=5).contains(&version) {
+        bail!(
+            "Entry `{}`: sing-box rule-set source format version must be between 1 and 5, got {}",
+            entry_name,
+            version
+        );
+    }
 
     let attr_filters = entry.attr_filters.clone().unwrap_or_default();
     let depends = entry.depends.clone().unwrap_or_default();
@@ -622,48 +543,74 @@ fn build_domi_text_for_base(geosite: &GeoSiteList, base: &str) -> Result<String>
     Ok(lines.join("\n"))
 }
 
-fn build_rule_set_json(rules: &[Rule], version: u8) -> Result<String> {
-    let merged_rule = merge_rules_by_json_keys(rules)?;
-    let mut root = serde_json::Map::new();
-    root.insert("version".to_string(), serde_json::Value::from(version));
-    root.insert(
-        "rules".to_string(),
-        serde_json::Value::Array(vec![serde_json::Value::Object(merged_rule)]),
-    );
-    serde_json::to_string_pretty(&serde_json::Value::Object(root))
-        .context("JSON serialization failed")
+fn build_rule_set_json(entries: Vec<Entry>, version: u8) -> Result<String> {
+    let merged = FlatDomains::new("merged", entries);
+    let mut rule_set = RuleSet::from_iter([Rule::from(merged)]);
+    // domi currently defaults to version 1; retain its rule construction while
+    // honoring the source-format version selected by the user.
+    rule_set.version = version;
+    serde_json::to_string_pretty(&rule_set).context("JSON serialization failed")
 }
 
-fn merge_rules_by_json_keys(rules: &[Rule]) -> Result<serde_json::Map<String, serde_json::Value>> {
-    // key -> deduped value set. Use BTree* for stable output.
-    let mut merged: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    for rule in rules {
-        let value = serde_json::to_value(rule).context("Rule serialization failed")?;
-        let serde_json::Value::Object(obj) = value else {
-            continue;
-        };
-
-        for (key, value) in obj {
-            let serde_json::Value::Array(arr) = value else {
-                continue;
-            };
-            let bucket = merged.entry(key).or_default();
-            for item in arr {
-                if let serde_json::Value::String(s) = item {
-                    bucket.insert(s);
-                }
-            }
-        }
-    }
-
-    let mut out = serde_json::Map::new();
-    for (key, values) in merged {
-        let arr = values
+    #[test]
+    fn domi_rule_set_merges_and_deduplicates_entries() {
+        let first = Entries::parse("first", "domain:example.com\nfull:www.example.com");
+        let second = Entries::parse("second", "domain:example.com @cn\nkeyword:example");
+        let entries = first
+            .flatten("first", None)
+            .unwrap()
+            .into_vec()
             .into_iter()
-            .map(serde_json::Value::String)
-            .collect::<Vec<_>>();
-        out.insert(key, serde_json::Value::Array(arr));
+            .chain(second.flatten("second", None).unwrap().into_vec())
+            .collect();
+
+        let json = build_rule_set_json(entries, 2).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(value["version"], 2);
+        assert_eq!(
+            value["rules"][0]["domain_suffix"],
+            serde_json::json!(["example.com"])
+        );
+        assert_eq!(
+            value["rules"][0]["domain_keyword"],
+            serde_json::json!(["example"])
+        );
     }
-    Ok(out)
+
+    #[test]
+    fn accepts_supported_rule_set_version() {
+        let entry = EntryConfig {
+            bases: Some(vec!["test".to_string()]),
+            ..EntryConfig::default()
+        };
+        let global = Some(GlobalConfig {
+            version: Some(2),
+            input: Some(PathBuf::from("geosite.dat")),
+            ..GlobalConfig::default()
+        });
+
+        let config = entry_to_effective("test".to_string(), &entry, &global, true).unwrap();
+        assert_eq!(config.version, 2);
+    }
+
+    #[test]
+    fn rejects_unsupported_rule_set_version() {
+        let entry = EntryConfig {
+            bases: Some(vec!["test".to_string()]),
+            ..EntryConfig::default()
+        };
+        let global = Some(GlobalConfig {
+            version: Some(6),
+            input: Some(PathBuf::from("geosite.dat")),
+            ..GlobalConfig::default()
+        });
+
+        let error = entry_to_effective("test".to_string(), &entry, &global, true).unwrap_err();
+        assert!(error.to_string().contains("between 1 and 5"));
+    }
 }
