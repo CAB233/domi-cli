@@ -3,7 +3,7 @@ mod dag;
 mod geosite;
 mod io;
 
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -11,7 +11,8 @@ use domi::Entry;
 
 use crate::{
     config::resolve_jobs,
-    geosite::{build_rule_set_json, list_attrs, run_one},
+    geosite::{GeositeCache, build_rule_set_json, extract_entries, list_attrs},
+    io::{ensure_parent_dir, write_file_atomic},
 };
 
 #[derive(Debug, Args, Clone)]
@@ -61,27 +62,31 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        None => {
-            let jobs = resolve_jobs(cli.convert.config.as_deref(), &cli.convert.entries)?;
-            let mut entries_map: HashMap<String, Vec<Entry>> = HashMap::new();
+        None => run_convert(&cli.convert),
+    }
+}
 
-            for job in jobs.iter() {
-                let mut final_entries = collect_depends_entries(&job.depends, &entries_map)?;
-                final_entries.extend(run_one(job)?);
+fn run_convert(args: &ConvertArgs) -> Result<()> {
+    let jobs = resolve_jobs(args.config.as_deref(), &args.entries)?;
+    let mut entries_map: HashMap<String, Vec<Entry>> = HashMap::new();
+    let mut cache = GeositeCache::default();
 
-                entries_map.insert(job.entry_name.clone(), final_entries.clone());
+    for job in &jobs {
+        let mut final_entries = collect_depends_entries(&job.depends, &entries_map)?;
+        final_entries.extend(extract_entries(job, &mut cache)?);
 
-                if let Some(output) = &job.output {
-                    let json = build_rule_set_json(final_entries, job.version)?;
-                    let json_with_eol = format!("{json}\n");
-                    fs::write(output, json_with_eol).with_context(|| {
-                        format!("Failed to write JSON file: {}", output.display())
-                    })?;
-                }
-            }
-            Ok(())
+        entries_map.insert(job.entry_name.clone(), final_entries.clone());
+
+        if let Some(output) = &job.output {
+            let json = build_rule_set_json(final_entries, job.version)?;
+            let json_with_eol = format!("{json}\n");
+            ensure_parent_dir(output)?;
+            write_file_atomic(output, json_with_eol.as_bytes())
+                .with_context(|| format!("Failed to write JSON file: {}", output.display()))?;
         }
     }
+
+    Ok(())
 }
 
 fn collect_depends_entries(
@@ -92,7 +97,7 @@ fn collect_depends_entries(
     for dep in depends {
         let entries = entries_map
             .get(dep)
-            .with_context(|| format!("Entry `{}` not found in depends", dep))?;
+            .with_context(|| format!("Entry `{dep}` not found in depends"))?;
         all_entries.extend_from_slice(entries);
     }
 
