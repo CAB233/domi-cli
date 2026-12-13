@@ -12,7 +12,7 @@ use domi::Entry;
 use crate::{
     config::resolve_jobs,
     geosite::{
-        DownloadPolicy, GeositeCache, build_rule_set_json, extract_entries, list_attrs, list_bases,
+        DownloadPolicy, GeositeCache, build_rule_set, extract_entries, list_attrs, list_bases,
     },
     io::{ensure_parent_dir, write_file_atomic},
 };
@@ -34,6 +34,14 @@ struct ConvertArgs {
     /// Skip all downloads and read local input files only (alias for --download never)
     #[arg(long = "no-download", conflicts_with = "download")]
     no_download: bool,
+
+    /// Validate config and compute rule stats without writing output JSON files
+    #[arg(long = "dry-run")]
+    dry_run: bool,
+
+    /// Suppress build summary output
+    #[arg(short = 'q', long = "quiet")]
+    quiet: bool,
 }
 
 impl ConvertArgs {
@@ -125,11 +133,23 @@ fn run_convert(args: &ConvertArgs) -> Result<()> {
         entries_map.insert(job.entry_name.clone(), final_entries.clone());
 
         if let Some(output) = &job.output {
-            let json = build_rule_set_json(final_entries, job.version)?;
-            let json_with_eol = format!("{json}\n");
-            ensure_parent_dir(output)?;
-            write_file_atomic(output, json_with_eol.as_bytes())
-                .with_context(|| format!("Failed to write JSON file: {}", output.display()))?;
+            let built = build_rule_set(final_entries, job.version)?;
+            if !args.dry_run {
+                let json_with_eol = format!("{}\n", built.json);
+                ensure_parent_dir(output)?;
+                write_file_atomic(output, json_with_eol.as_bytes())
+                    .with_context(|| format!("Failed to write JSON file: {}", output.display()))?;
+            }
+
+            if !args.quiet {
+                let tag = if args.dry_run { "dry-run" } else { "ok" };
+                println!(
+                    "[{tag}] {} -> {} ({})",
+                    job.entry_name,
+                    output.display(),
+                    built.stats
+                );
+            }
         }
     }
 

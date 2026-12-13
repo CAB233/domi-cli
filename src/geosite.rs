@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -26,6 +26,52 @@ pub(crate) enum DownloadPolicy {
     Missing,
     /// Never download; always read from the local input file
     Never,
+}
+
+/// Summary counts of rules emitted in a sing-box rule-set.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RuleStats {
+    pub(crate) domain: usize,
+    pub(crate) domain_suffix: usize,
+    pub(crate) domain_keyword: usize,
+    pub(crate) domain_regex: usize,
+}
+
+impl RuleStats {
+    pub(crate) fn total(&self) -> usize {
+        self.domain + self.domain_suffix + self.domain_keyword + self.domain_regex
+    }
+
+    fn from_rule_set(rule_set: &RuleSet) -> Self {
+        let mut stats = Self::default();
+        for rule in &rule_set.rules {
+            stats.domain += rule.domain.as_deref().map_or(0, <[Box<str>]>::len);
+            stats.domain_suffix += rule.domain_suffix.as_deref().map_or(0, <[Box<str>]>::len);
+            stats.domain_keyword += rule.domain_keyword.as_deref().map_or(0, <[Box<str>]>::len);
+            stats.domain_regex += rule.domain_regex.as_deref().map_or(0, <[Box<str>]>::len);
+        }
+        stats
+    }
+}
+
+impl fmt::Display for RuleStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "total: {} (suffix: {}, domain: {}, keyword: {}, regex: {})",
+            self.total(),
+            self.domain_suffix,
+            self.domain,
+            self.domain_keyword,
+            self.domain_regex
+        )
+    }
+}
+
+/// Serialized rule-set JSON paired with its summary statistics.
+pub(crate) struct BuiltRuleSet {
+    pub(crate) json: String,
+    pub(crate) stats: RuleStats,
 }
 
 #[derive(Debug)]
@@ -171,6 +217,18 @@ fn collect_bases(geosite: &GeoSiteList, filter: Option<&str>) -> Vec<(String, us
     counts.into_iter().collect()
 }
 
+/// Build sing-box JSON rule-set content and summary statistics from merged entries.
+pub(crate) fn build_rule_set(entries: Vec<Entry>, version: u8) -> Result<BuiltRuleSet> {
+    let merged = FlatDomains::new("merged", entries);
+    let mut rule_set = RuleSet::from_iter([Rule::from(merged)]);
+    // domi currently defaults to version 1; retain its rule construction while
+    // honoring the source-format version selected by the user.
+    rule_set.version = version;
+    let stats = RuleStats::from_rule_set(&rule_set);
+    let json = serde_json::to_string_pretty(&rule_set).context("JSON serialization failed")?;
+    Ok(BuiltRuleSet { json, stats })
+}
+
 /// Parse `has:cn` / `lacks:cn` arguments.
 fn parse_attr_filters(raw_filters: &[String]) -> Result<Vec<OwnedAttrFilter>> {
     let mut filters = Vec::with_capacity(raw_filters.len());
@@ -305,15 +363,6 @@ fn is_not_redundant(entry: &Entry, suffix_domains: &HashSet<Rc<str>>) -> bool {
     true
 }
 
-pub(crate) fn build_rule_set_json(entries: Vec<Entry>, version: u8) -> Result<String> {
-    let merged = FlatDomains::new("merged", entries);
-    let mut rule_set = RuleSet::from_iter([Rule::from(merged)]);
-    // domi currently defaults to version 1; retain its rule construction while
-    // honoring the source-format version selected by the user.
-    rule_set.version = version;
-    serde_json::to_string_pretty(&rule_set).context("JSON serialization failed")
-}
-
 #[cfg(test)]
 mod tests {
     use domi::{
@@ -324,7 +373,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn domi_rule_set_merges_and_deduplicates_entries() {
+    fn domi_rule_set_merges_deduplicates_and_reports_stats() {
         let first = Entries::parse("first", "domain:example.com\nfull:www.example.com");
         let second = Entries::parse("second", "domain:example.com @cn\nkeyword:example");
         let entries = first
@@ -335,8 +384,8 @@ mod tests {
             .chain(second.flatten("second", None).unwrap().into_vec())
             .collect();
 
-        let json = build_rule_set_json(entries, 2).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let built = build_rule_set(entries, 2).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&built.json).unwrap();
 
         assert_eq!(value["version"], 2);
         assert_eq!(
@@ -347,6 +396,16 @@ mod tests {
             value["rules"][0]["domain_keyword"],
             serde_json::json!(["example"])
         );
+        assert_eq!(
+            built.stats,
+            RuleStats {
+                domain: 0,
+                domain_suffix: 1,
+                domain_keyword: 1,
+                domain_regex: 0,
+            }
+        );
+        assert_eq!(built.stats.total(), 2);
     }
 
     #[test]
@@ -416,8 +475,8 @@ mod tests {
 
         let filters = parse_attr_filters(&["lacks:ads".to_string()]).unwrap();
         let entries = extract_site_entries(&site, "test-site", &filters).unwrap();
-        let json = build_rule_set_json(entries, 2).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let built = build_rule_set(entries, 2).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&built.json).unwrap();
 
         assert_eq!(
             value["rules"][0]["domain_suffix"],
