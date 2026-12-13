@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "domi-cli"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
