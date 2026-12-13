@@ -1,99 +1,65 @@
 # domi-cli
 
-Convert geosite.dat domain rules to sing-box JSON rule-set format.
+将 `geosite.dat` 域名规则转换为 sing-box JSON 规则集的命令行工具。
 
-## Build
+## 构建
 
-Requires Rust 1.88 or newer and `protoc`.
+需要 Rust 1.88+ 与 `protoc`：
 
 ```bash
 cargo build --release
 ```
 
-## Usage
-
-### Configuration File
-
-All settings are managed via a config file. Create a configuration file, such as `config.toml`:
-
-```toml
-[__config__]
-# Global settings (version, geosite source)
-# version: rule-set source format version (1-5; default: 2)
-# url: download URL (optional)
-# input: local file path (required)
-url = "https://example.com/geosite.dat"
-input = "geosite.dat"
-version = 2
-
-[entry-name]
-# Entry-specific settings (can override global url/input)
-# depends: entries to depend on for merging (optional, array)
-# url: override global (optional)
-# input: override global (optional)
-# bases: list of geosite bases to export (required)
-# output: output JSON path (optional, defaults to <entry-name>.json)
-# internal: don't output file, only used for depends (optional, boolean)
-# attr_filters: attribute filters like "has:cn" / "lacks:ads" (optional)
-bases = ["geolocation-cn"]
-attr_filters = ["lacks:cn"]
-output = "rules.json"
-```
-
-#### Config Rules
-
-- `[__config__]` - Global config (only these fields: `version`, `url`, `input`)
-  - `version`: sing-box rule-set source format version (`1`-`5`), defaults to `2`
-  - `url`: download URL
-  - `input`: local file path
-- Entry `url` + `input`: download before each run
-- Entry `input` only: read from local file, no download
-- Entry can override global `url` / `input` for different sources
-- `depends` field: multiple entries supported, array format `depends = ["A", "B"]`
-- `internal` field: if true, no output file, but can be referenced by depends
-- `output` and `internal` cannot both be specified
-
-#### Dependency Example
-
-```toml
-[cn]
-bases = ["geolocation-cn"]
-internal = true
-
-[global]
-bases = ["geolocation-!cn"]
-attr_filters = ["lacks:cn"]
-output = "global.json"
-
-[merged]
-depends = ["cn", "global"]
-bases = ["private"]
-output = "merged.json"
-```
-
-The processing order will be topologically sorted. `merged` will merge results from `cn` and `global` first, then merge with its own `bases`.
-
-### Run All Entries
+## 快速开始
 
 ```bash
+# 运行配置中的所有 entry
 domi-cli --config config.toml
-```
 
-### Run Specific Entry(s)
-
-```bash
+# 仅运行指定 entry（自动解析其传递依赖）
 domi-cli --config config.toml --entry cn
-domi-cli --config config.toml --entry cn --entry global
+
+# 预览规则统计，不写入输出文件
+domi-cli --config config.toml --dry-run
+
+# 跳过下载，仅使用本地文件
+domi-cli --config config.toml --no-download
+
+# 查看 geosite 文件中的可用分组与属性标签
+domi-cli list-bases geosite.dat --filter geo --count
+domi-cli list-attrs geosite.dat
 ```
 
-### Subcommand
+## 配置项说明
 
-List unique attribute tags from geosite.dat:
+所有规则转换均通过 TOML 配置文件定义，完整示例见 [config.example.toml](config.example.toml)。
 
-```bash
-domi-cli list-attrs path/to/geosite.dat
-```
+### `[__config__]`（全局默认配置，可选）
 
-## Acknowledgments
+| 选项 | 类型 | 作用与意义 |
+| :--- | :--- | :--- |
+| `version` | `u8` | 输出的 sing-box 规则集源码格式版本，取值 `1`–`5`，默认 `2` |
+| `url` | `string` | 默认的 `geosite.dat` 下载地址 |
+| `input` | `string` | 默认的本地 `geosite.dat` 文件路径 |
 
-Inspired by [chise0713/domi](https://github.com/chise0713/domi)
+### `[<entry>]`（规则条目配置）
+
+每个非 `[__config__]` 的表即为一个独立任务，表名为条目名称：
+
+| 选项 | 类型 | 作用与意义 |
+| :--- | :--- | :--- |
+| `bases` | `string[]` | 要从 `geosite.dat` 中提取的分组名列表（若已配置 `depends` 则可省略） |
+| `depends` | `string[]` | 依赖的其他条目名称列表，先合并它们的规则再并入当前条目 |
+| `attr_filters` | `string[]` | 属性过滤条件，支持 `has:<tag>`（必须包含）与 `lacks:<tag>`（必须排除） |
+| `output` | `string` | 输出的 JSON 文件路径，默认 `<entry>.json`（与 `internal = true` 互斥） |
+| `internal` | `bool` | 标记为内部中间条目，不生成输出文件，仅供其他条目通过 `depends` 引用，默认 `false` |
+| `url` | `string` | 为当前条目单独指定下载源，覆盖全局 `url` |
+| `input` | `string` | 为当前条目单独指定本地文件路径，覆盖全局 `input` |
+
+## 完整文档
+
+关于配置继承与校验规则、依赖链与聚合写法、下载策略（`--download`）、缓存机制以及全部 CLI 参数的详细说明，请参阅 [docs/USAGE.md](docs/USAGE.md)。
+
+## 致谢
+
+灵感与核心规则处理来自 [chise0713/domi](https://github.com/chise0713/domi)。
