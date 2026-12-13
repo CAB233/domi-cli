@@ -11,7 +11,7 @@ use domi::Entry;
 
 use crate::{
     config::resolve_jobs,
-    geosite::{GeositeCache, build_rule_set_json, extract_entries, list_attrs},
+    geosite::{GeositeCache, build_rule_set_json, extract_entries, list_attrs, list_bases},
     io::{ensure_parent_dir, write_file_atomic},
 };
 
@@ -33,10 +33,27 @@ struct ListAttrsArgs {
     geosite: PathBuf,
 }
 
+#[derive(Debug, Args, Clone)]
+struct ListBasesArgs {
+    /// Path to a GeoSite file
+    #[arg(index = 1)]
+    geosite: PathBuf,
+
+    /// Filter base names by case-insensitive substring
+    #[arg(long = "filter")]
+    filter: Option<String>,
+
+    /// Show domain count next to each base name
+    #[arg(long = "count")]
+    count: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// List available attribute tags from a GeoSite file
     ListAttrs(ListAttrsArgs),
+    /// List available base (category) names from a GeoSite file
+    ListBases(ListBasesArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -59,6 +76,16 @@ fn main() -> Result<()> {
         Some(Commands::ListAttrs(args)) => {
             for attr in list_attrs(&args.geosite)? {
                 println!("{attr}");
+            }
+            Ok(())
+        }
+        Some(Commands::ListBases(args)) => {
+            for (name, count) in list_bases(&args.geosite, args.filter.as_deref())? {
+                if args.count {
+                    println!("{name}\t{count}");
+                } else {
+                    println!("{name}");
+                }
             }
             Ok(())
         }

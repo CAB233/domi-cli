@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -114,6 +114,33 @@ pub(crate) fn list_attrs(path: &Path) -> Result<BTreeSet<String>> {
     }
 
     Ok(attrs)
+}
+
+/// Collect sorted `(base_name, domain_count)` entries from a geosite file,
+/// optionally filtered by case-insensitive substring.
+pub(crate) fn list_bases(path: &Path, filter: Option<&str>) -> Result<Vec<(String, usize)>> {
+    let geosite = load_geosite(path)?;
+    Ok(collect_bases(&geosite, filter))
+}
+
+fn collect_bases(geosite: &GeoSiteList, filter: Option<&str>) -> Vec<(String, usize)> {
+    let filter_lower = filter.map(str::to_ascii_lowercase);
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for site in &geosite.entry {
+        let name = site.country_code.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(needle) = &filter_lower
+            && !name.contains(needle.as_str())
+        {
+            continue;
+        }
+        *counts.entry(name).or_insert(0) += site.domain.len();
+    }
+
+    counts.into_iter().collect()
 }
 
 /// Parse `has:cn` / `lacks:cn` arguments.
@@ -374,6 +401,39 @@ mod tests {
             value["rules"][0]["domain_regex"],
             serde_json::json!(["^foo #bar baz$"])
         );
+    }
+
+    #[test]
+    fn collect_bases_sorts_and_filters_case_insensitively() {
+        let geosite = GeoSiteList {
+            entry: vec![
+                GeoSite {
+                    country_code: "GOOGLE".to_string(),
+                    domain: vec![Domain::default(), Domain::default()],
+                },
+                GeoSite {
+                    country_code: "GEOLOCATION-CN".to_string(),
+                    domain: vec![Domain::default()],
+                },
+                GeoSite {
+                    country_code: "APPLE".to_string(),
+                    domain: vec![],
+                },
+            ],
+        };
+
+        let all = collect_bases(&geosite, None);
+        assert_eq!(
+            all,
+            vec![
+                ("apple".to_string(), 0),
+                ("geolocation-cn".to_string(), 1),
+                ("google".to_string(), 2),
+            ]
+        );
+
+        let filtered = collect_bases(&geosite, Some("GEO"));
+        assert_eq!(filtered, vec![("geolocation-cn".to_string(), 1)]);
     }
 
     #[test]
