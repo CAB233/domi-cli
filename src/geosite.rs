@@ -1,13 +1,14 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use anyhow::{Context, Result, bail};
 use domi::{
-    AttrFilter, Entries, Entry, FlatDomains,
-    geosite::proto::{GeoSiteList, domain},
+    DomainKind, Entry, FlatDomains, Kind,
+    geosite::proto::{GeoSite, GeoSiteList, domain},
     srs::{Rule, RuleSet},
 };
 use prost::Message;
@@ -86,17 +87,11 @@ pub(crate) fn extract_entries(
     let mut selected_entries = Vec::new();
 
     for base in &config.bases {
-        let text = build_domi_text_for_base(geosite, base)
+        let site = find_site(geosite, base)
             .with_context(|| format!("Base `{base}` not found in geosite"))?;
-
-        // Use domi's flatten + AttrFilter to ensure consistent behavior.
-        let entries = Entries::parse(base, text);
-        let domi_filters = to_domi_filters(&filters);
-        let selected = entries
-            .flatten(base, domi_filters.as_deref())
+        let entries = extract_site_entries(site, base, &filters)
             .with_context(|| format!("Base `{base}` has no available domains after filtering"))?;
-
-        selected_entries.extend(selected.into_vec());
+        selected_entries.extend(entries);
     }
 
     Ok(selected_entries)
@@ -144,52 +139,115 @@ fn parse_attr_filters(raw_filters: &[String]) -> Result<Vec<OwnedAttrFilter>> {
     Ok(filters)
 }
 
-fn to_domi_filters(filters: &[OwnedAttrFilter]) -> Option<Vec<AttrFilter<'_>>> {
-    if filters.is_empty() {
-        return None;
-    }
-
-    Some(
-        filters
-            .iter()
-            .map(|f| match f {
-                OwnedAttrFilter::Has(v) => AttrFilter::Has(v.as_str()),
-                OwnedAttrFilter::Lacks(v) => AttrFilter::Lacks(v.as_str()),
-            })
-            .collect(),
-    )
-}
-
-fn build_domi_text_for_base(geosite: &GeoSiteList, base: &str) -> Result<String> {
-    let site = geosite
+fn find_site<'a>(geosite: &'a GeoSiteList, base: &str) -> Option<&'a GeoSite> {
+    geosite
         .entry
         .iter()
         .find(|s| s.country_code.eq_ignore_ascii_case(base))
-        .with_context(|| format!("Base `{base}` does not exist"))?;
+}
 
-    let mut lines = Vec::with_capacity(site.domain.len());
+/// Convert protobuf `GeoSite` domains directly into deduplicated, polished `domi::Entry`
+/// values without intermediate text serialization/re-parsing.
+fn extract_site_entries(
+    site: &GeoSite,
+    base: &str,
+    filters: &[OwnedAttrFilter],
+) -> Option<Vec<Entry>> {
+    let mut entries = Vec::with_capacity(site.domain.len());
+    let empty_attrs: Rc<[Rc<str>]> = Rc::from([]);
 
     for d in &site.domain {
-        let prefix = match domain::Type::try_from(d.r#type).unwrap_or(domain::Type::Plain) {
-            domain::Type::Plain => "keyword",
-            domain::Type::Regex => "regexp",
-            domain::Type::RootDomain => "domain",
-            domain::Type::Full => "full",
-        };
-
-        let mut line = format!("{prefix}:{}", d.value.trim());
-
-        for attr in &d.attribute {
-            if !attr.key.trim().is_empty() {
-                line.push_str(" @");
-                line.push_str(attr.key.trim());
-            }
+        let value = d.value.trim();
+        if value.is_empty() {
+            continue;
         }
 
-        lines.push(line);
+        let mut attr_keys: Vec<&str> = d
+            .attribute
+            .iter()
+            .map(|a| a.key.trim())
+            .filter(|k| !k.is_empty())
+            .collect();
+
+        if !matches_attr_filters(&attr_keys, filters) {
+            continue;
+        }
+
+        let kind = match domain::Type::try_from(d.r#type).unwrap_or(domain::Type::Plain) {
+            domain::Type::Plain => Kind::Domain(DomainKind::Keyword),
+            domain::Type::Regex => Kind::Domain(DomainKind::Regex),
+            domain::Type::RootDomain => Kind::Domain(DomainKind::Suffix),
+            domain::Type::Full => Kind::Domain(DomainKind::Full),
+        };
+
+        let attrs = if attr_keys.is_empty() {
+            Rc::clone(&empty_attrs)
+        } else {
+            attr_keys.sort_unstable();
+            attr_keys.dedup();
+            attr_keys.into_iter().map(Rc::<str>::from).collect()
+        };
+
+        entries.push(Entry {
+            kind,
+            value: Rc::from(value),
+            attrs,
+        });
     }
 
-    Ok(lines.join("\n"))
+    let mut entries = FlatDomains::new(base, entries).into_vec();
+    polish_redundant_domains(&mut entries);
+
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
+}
+
+fn matches_attr_filters(attrs: &[&str], filters: &[OwnedAttrFilter]) -> bool {
+    filters.iter().all(|filter| match filter {
+        OwnedAttrFilter::Has(expected) => attrs.iter().any(|&a| a == expected),
+        OwnedAttrFilter::Lacks(excluded) => attrs.iter().all(|&a| a != excluded),
+    })
+}
+
+/// Mirror `domi`'s `flatten::polish`: drop unattributed `Full` / `Suffix` entries
+/// already covered by a broader `Suffix` entry in the same set.
+fn polish_redundant_domains(entries: &mut Vec<Entry>) {
+    let suffix_domains: HashSet<Rc<str>> = entries
+        .iter()
+        .filter(|e| matches!(e.kind, Kind::Domain(DomainKind::Suffix)))
+        .map(|e| Rc::clone(&e.value))
+        .collect();
+
+    entries.retain(|entry| match entry.kind {
+        Kind::Domain(DomainKind::Regex) | Kind::Domain(DomainKind::Keyword) => true,
+        Kind::Domain(DomainKind::Suffix) | Kind::Domain(DomainKind::Full) => {
+            if !entry.attrs.is_empty() {
+                return true;
+            }
+            is_not_redundant(entry, &suffix_domains)
+        }
+        Kind::Include => false,
+    });
+}
+
+fn is_not_redundant(entry: &Entry, suffix_domains: &HashSet<Rc<str>>) -> bool {
+    let mut domain = entry.value.as_ref();
+
+    if matches!(entry.kind, Kind::Domain(DomainKind::Full)) && suffix_domains.contains(domain) {
+        return false;
+    }
+
+    while let Some((_, rest)) = domain.split_once('.') {
+        domain = rest;
+        if suffix_domains.contains(domain) {
+            return false;
+        }
+    }
+
+    true
 }
 
 pub(crate) fn build_rule_set_json(entries: Vec<Entry>, version: u8) -> Result<String> {
@@ -203,6 +261,11 @@ pub(crate) fn build_rule_set_json(entries: Vec<Entry>, version: u8) -> Result<St
 
 #[cfg(test)]
 mod tests {
+    use domi::{
+        Entries,
+        geosite::proto::{Domain, GeoSite, domain::Attribute},
+    };
+
     use super::*;
 
     #[test]
@@ -258,6 +321,59 @@ mod tests {
         assert!(parse_attr_filters(&["invalid".to_string()]).is_err());
         assert!(parse_attr_filters(&["has:   ".to_string()]).is_err());
         assert!(parse_attr_filters(&["eq:cn".to_string()]).is_err());
+    }
+
+    #[test]
+    fn direct_protobuf_extraction_handles_regex_special_chars_and_filters() {
+        let site = GeoSite {
+            country_code: "TEST-SITE".to_string(),
+            domain: vec![
+                Domain {
+                    r#type: domain::Type::RootDomain as i32,
+                    value: "example.com".to_string(),
+                    attribute: vec![],
+                },
+                // Redundant subdomain without attributes should be pruned.
+                Domain {
+                    r#type: domain::Type::Full as i32,
+                    value: "www.example.com".to_string(),
+                    attribute: vec![],
+                },
+                // Regex containing '#' and spaces would break text-based parsing.
+                Domain {
+                    r#type: domain::Type::Regex as i32,
+                    value: "^foo #bar baz$".to_string(),
+                    attribute: vec![Attribute {
+                        key: "cn".to_string(),
+                        typed_value: None,
+                    }],
+                },
+                Domain {
+                    r#type: domain::Type::Plain as i32,
+                    value: "ad-tracker".to_string(),
+                    attribute: vec![Attribute {
+                        key: "ads".to_string(),
+                        typed_value: None,
+                    }],
+                },
+            ],
+        };
+
+        let filters = parse_attr_filters(&["lacks:ads".to_string()]).unwrap();
+        let entries = extract_site_entries(&site, "test-site", &filters).unwrap();
+        let json = build_rule_set_json(entries, 2).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(
+            value["rules"][0]["domain_suffix"],
+            serde_json::json!(["example.com"])
+        );
+        assert!(value["rules"][0].get("domain").is_none());
+        assert!(value["rules"][0].get("domain_keyword").is_none());
+        assert_eq!(
+            value["rules"][0]["domain_regex"],
+            serde_json::json!(["^foo #bar baz$"])
+        );
     }
 
     #[test]
