@@ -69,20 +69,14 @@ fn main() -> Result<()> {
                 let mut final_entries = collect_depends_entries(&job.depends, &entries_map)?;
                 final_entries.extend(run_one(job)?);
 
-                if let Some(name) = &job.entry_name {
-                    entries_map.insert(name.clone(), final_entries.clone());
-                }
+                entries_map.insert(job.entry_name.clone(), final_entries.clone());
 
-                if !job.internal {
+                if let Some(output) = &job.output {
                     let json = build_rule_set_json(final_entries, job.version)?;
-                    if let Some(output) = &job.output {
-                        let json_with_eol = format!("{}\n", json);
-                        fs::write(output, json_with_eol).with_context(|| {
-                            format!("Failed to write JSON file: {}", output.display())
-                        })?;
-                    } else {
-                        println!("{json}");
-                    }
+                    let json_with_eol = format!("{json}\n");
+                    fs::write(output, json_with_eol).with_context(|| {
+                        format!("Failed to write JSON file: {}", output.display())
+                    })?;
                 }
             }
             Ok(())

@@ -17,12 +17,21 @@ enum OwnedAttrFilter {
 }
 
 pub(crate) fn run_one(config: &EffectiveConfig) -> Result<Vec<Entry>> {
-    // Download geosite if both url and path are configured.
-    if config.download_enabled {
-        download_geosite(config.url.as_ref().unwrap(), &config.input)?;
+    if config.bases.is_empty() {
+        return Ok(Vec::new());
     }
 
-    let geosite = load_geosite(&config.input)?;
+    let input = config
+        .input
+        .as_deref()
+        .with_context(|| format!("Entry `{}`: missing input", config.entry_name))?;
+
+    // Download geosite if both url and path are configured.
+    if config.download_enabled {
+        download_geosite(config.url.as_ref().unwrap(), input)?;
+    }
+
+    let geosite = load_geosite(input)?;
     let filters = parse_attr_filters(&config.attr_filters)?;
     let mut selected_entries = Vec::new();
 
