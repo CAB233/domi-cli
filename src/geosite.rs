@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
 use domi::{
     DomainKind, Entry, FlatDomains, Kind,
     geosite::proto::{GeoSite, GeoSiteList, domain},
@@ -15,6 +16,18 @@ use prost::Message;
 
 use crate::{config::EffectiveConfig, io::download_file};
 
+/// Controls how configured download URLs are handled during a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub(crate) enum DownloadPolicy {
+    /// Always download configured URLs (once per unique input per run)
+    #[default]
+    Always,
+    /// Only download when the local input file does not exist
+    Missing,
+    /// Never download; always read from the local input file
+    Never,
+}
+
 #[derive(Debug)]
 enum OwnedAttrFilter {
     Has(String),
@@ -22,20 +35,35 @@ enum OwnedAttrFilter {
 }
 
 /// Per-run cache to avoid redundant downloads and protobuf decodes across entries.
-#[derive(Default)]
 pub(crate) struct GeositeCache {
+    download_policy: DownloadPolicy,
     downloaded: HashMap<PathBuf, String>,
     loaded: HashMap<PathBuf, GeoSiteList>,
 }
 
 impl GeositeCache {
+    pub(crate) fn new(download_policy: DownloadPolicy) -> Self {
+        Self {
+            download_policy,
+            downloaded: HashMap::new(),
+            loaded: HashMap::new(),
+        }
+    }
+
     pub(crate) fn get_or_load(
         &mut self,
         input: &Path,
         url: Option<&str>,
         download_enabled: bool,
     ) -> Result<&GeoSiteList> {
-        if download_enabled {
+        let should_download = download_enabled
+            && match self.download_policy {
+                DownloadPolicy::Always => true,
+                DownloadPolicy::Missing => !input.exists(),
+                DownloadPolicy::Never => false,
+            };
+
+        if should_download {
             let url = url.context("Internal error: download enabled without URL")?;
             if let Some(prev_url) = self.downloaded.get(input) {
                 if prev_url != url {
@@ -335,7 +363,7 @@ mod tests {
             attr_filters: Vec::new(),
         };
 
-        let mut cache = GeositeCache::default();
+        let mut cache = GeositeCache::new(DownloadPolicy::Always);
         let entries = extract_entries(&cfg, &mut cache).unwrap();
         assert!(entries.is_empty());
     }
@@ -437,8 +465,8 @@ mod tests {
     }
 
     #[test]
-    fn geosite_cache_rejects_conflicting_download_urls() {
-        let mut cache = GeositeCache::default();
+    fn geosite_cache_respects_download_policy_and_rejects_url_conflicts() {
+        let mut cache = GeositeCache::new(DownloadPolicy::Always);
         let path = PathBuf::from("geosite.dat");
         cache
             .downloaded
@@ -448,5 +476,16 @@ mod tests {
             .get_or_load(&path, Some("https://example.com/b.dat"), true)
             .unwrap_err();
         assert!(err.to_string().contains("Conflicting download URLs"));
+
+        // Never policy skips download even when URL is invalid, and fails on missing local file.
+        let mut offline_cache = GeositeCache::new(DownloadPolicy::Never);
+        let err = offline_cache
+            .get_or_load(
+                Path::new("/nonexistent/path/geosite.dat"),
+                Some("http://127.0.0.1:1/unreachable.dat"),
+                true,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("Failed to read geosite file"));
     }
 }

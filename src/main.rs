@@ -11,7 +11,9 @@ use domi::Entry;
 
 use crate::{
     config::resolve_jobs,
-    geosite::{GeositeCache, build_rule_set_json, extract_entries, list_attrs, list_bases},
+    geosite::{
+        DownloadPolicy, GeositeCache, build_rule_set_json, extract_entries, list_attrs, list_bases,
+    },
     io::{ensure_parent_dir, write_file_atomic},
 };
 
@@ -24,6 +26,24 @@ struct ConvertArgs {
     /// Specific entry to run (can be repeated)
     #[arg(long = "entry")]
     entries: Vec<String>,
+
+    /// Download policy for entries with a configured URL
+    #[arg(long = "download", value_enum)]
+    download: Option<DownloadPolicy>,
+
+    /// Skip all downloads and read local input files only (alias for --download never)
+    #[arg(long = "no-download", conflicts_with = "download")]
+    no_download: bool,
+}
+
+impl ConvertArgs {
+    fn effective_download_policy(&self) -> DownloadPolicy {
+        if self.no_download {
+            DownloadPolicy::Never
+        } else {
+            self.download.unwrap_or(DownloadPolicy::Always)
+        }
+    }
 }
 
 #[derive(Debug, Args, Clone)]
@@ -96,7 +116,7 @@ fn main() -> Result<()> {
 fn run_convert(args: &ConvertArgs) -> Result<()> {
     let jobs = resolve_jobs(args.config.as_deref(), &args.entries)?;
     let mut entries_map: HashMap<String, Vec<Entry>> = HashMap::new();
-    let mut cache = GeositeCache::default();
+    let mut cache = GeositeCache::new(args.effective_download_policy());
 
     for job in &jobs {
         let mut final_entries = collect_depends_entries(&job.depends, &entries_map)?;
