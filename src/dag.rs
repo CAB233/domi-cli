@@ -1,104 +1,134 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
-use crate::config::EntryConfig;
-
-/// Sort entries by depends order (topological sort).
-pub(crate) fn sort_by_depends(entries: &mut [(String, EntryConfig)]) -> Result<()> {
-    let count = entries.len();
-    if count <= 1 {
-        return Ok(());
-    }
-
-    let all_names: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
-
-    for (name, entry) in entries.iter() {
-        if let Some(deps) = &entry.depends {
-            for dep in deps {
-                if !all_names.contains(dep) {
-                    bail!("Entry `{}` depends on non-existent entry `{}`", name, dep);
-                }
-            }
-        }
-    }
-
-    let depends_map: HashMap<String, Vec<String>> = entries
-        .iter()
-        .map(|(n, e)| (n.clone(), e.depends.clone().unwrap_or_default()))
-        .collect();
-
-    let mut in_degree: HashMap<String, usize> =
-        entries.iter().map(|(n, _)| (n.clone(), 0)).collect();
-
-    for (name, deps) in &depends_map {
-        if let Some(deg) = in_degree.get_mut(name) {
-            *deg += deps.len();
-        }
-    }
-
-    for (name, deps) in &depends_map {
-        if detect_cycle(name, deps, &depends_map, &mut HashSet::new()) {
-            bail!(
-                "Circular dependency detected: {} depends on {:?}",
-                name,
-                deps
-            );
-        }
-    }
-
-    let empty_deps: Vec<String> = Vec::new();
-    let names: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
-    let mut queue: Vec<String> = names
-        .iter()
-        .filter(|n| in_degree[*n] == 0)
-        .cloned()
-        .collect();
-    let mut sorted = Vec::with_capacity(count);
-
-    while let Some(node) = queue.pop() {
-        sorted.push(node.clone());
-        for (name, deps) in entries.iter().map(|(n, e)| (n, &e.depends)) {
-            let deps = deps.as_deref().unwrap_or(&empty_deps);
-            if deps.contains(&node) {
-                let deg = in_degree.get_mut(name).unwrap();
-                *deg -= 1;
-                if *deg == 0 {
-                    queue.push(name.clone());
-                }
-            }
-        }
-    }
-
-    if sorted.len() != count {
-        bail!("Circular dependency detected in entries");
-    }
-
-    entries.sort_by_key(|(n, _)| sorted.iter().position(|s| s == n).unwrap());
-    Ok(())
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Visiting,
+    Visited,
 }
 
-fn detect_cycle(
-    name: &str,
-    deps: &[String],
-    depends_map: &HashMap<String, Vec<String>>,
-    visited: &mut HashSet<String>,
-) -> bool {
-    for start in deps {
-        let mut current = start.as_str();
-        while let Some(next_deps) = depends_map.get(current) {
-            if next_deps.iter().any(|d| d == name) {
-                return true;
+/// Resolve reachable nodes from `roots` in topological order (dependencies before dependents),
+/// rejecting missing dependencies and cycles with a clear path.
+pub(crate) fn resolve_execution_order(
+    deps_graph: &BTreeMap<&str, &[String]>,
+    roots: &[String],
+) -> Result<Vec<String>> {
+    let mut state: HashMap<&str, VisitState> = HashMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut ordered: Vec<String> = Vec::new();
+
+    fn dfs<'a>(
+        name: &'a str,
+        deps_graph: &BTreeMap<&'a str, &'a [String]>,
+        state: &mut HashMap<&'a str, VisitState>,
+        stack: &mut Vec<&'a str>,
+        ordered: &mut Vec<String>,
+    ) -> Result<()> {
+        if let Some(&s) = state.get(name) {
+            if s == VisitState::Visited {
+                return Ok(());
             }
-            if visited.contains(current) {
-                break;
-            }
-            visited.insert(current.to_string());
-            if next_deps.is_empty() {
-                break;
-            }
-            current = &next_deps[0];
+            let start = stack.iter().position(|&n| n == name).unwrap_or(0);
+            let mut cycle: Vec<&str> = stack[start..].to_vec();
+            cycle.push(name);
+            bail!("Circular dependency detected: {}", cycle.join(" -> "));
         }
+
+        let deps = deps_graph[name];
+        state.insert(name, VisitState::Visiting);
+        stack.push(name);
+
+        for dep in deps {
+            let Some((&dep_key, _)) = deps_graph.get_key_value(dep.as_str()) else {
+                bail!("Entry `{name}` depends on non-existent entry `{dep}`");
+            };
+            dfs(dep_key, deps_graph, state, stack, ordered)?;
+        }
+
+        stack.pop();
+        state.insert(name, VisitState::Visited);
+        ordered.push(name.to_string());
+        Ok(())
     }
-    false
+
+    for root in roots {
+        let (&root_key, _) = deps_graph
+            .get_key_value(root.as_str())
+            .with_context(|| format!("Entry `{root}` not found in config file"))?;
+        dfs(root_key, deps_graph, &mut state, &mut stack, &mut ordered)?;
+    }
+
+    Ok(ordered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn resolves_diamond_and_duplicate_deps() {
+        let a_deps = s(&[]);
+        let b_deps = s(&["a", "a"]);
+        let c_deps = s(&["a"]);
+        let d_deps = s(&["b", "c"]);
+
+        let mut graph: BTreeMap<&str, &[String]> = BTreeMap::new();
+        graph.insert("a", &a_deps);
+        graph.insert("b", &b_deps);
+        graph.insert("c", &c_deps);
+        graph.insert("d", &d_deps);
+
+        let ordered = resolve_execution_order(&graph, &s(&["a", "b", "c", "d"])).unwrap();
+        let pos = |n: &str| ordered.iter().position(|x| x == n).unwrap();
+        assert!(pos("a") < pos("b"));
+        assert!(pos("a") < pos("c"));
+        assert!(pos("b") < pos("d"));
+        assert!(pos("c") < pos("d"));
+    }
+
+    #[test]
+    fn rejects_single_entry_self_cycle_and_missing_dep() {
+        let self_deps = s(&["a"]);
+        let mut self_graph: BTreeMap<&str, &[String]> = BTreeMap::new();
+        self_graph.insert("a", &self_deps);
+        let err = resolve_execution_order(&self_graph, &s(&["a"])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Circular dependency detected: a -> a")
+        );
+
+        let missing_deps = s(&["nonexistent"]);
+        let mut missing_graph: BTreeMap<&str, &[String]> = BTreeMap::new();
+        missing_graph.insert("a", &missing_deps);
+        let err = resolve_execution_order(&missing_graph, &s(&["a"])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("depends on non-existent entry `nonexistent`")
+        );
+    }
+
+    #[test]
+    fn detects_multi_branch_cycle() {
+        let a_deps = s(&["ok_leaf", "b"]);
+        let leaf_deps = s(&[]);
+        let b_deps = s(&["c"]);
+        let c_deps = s(&["a"]);
+
+        let mut graph: BTreeMap<&str, &[String]> = BTreeMap::new();
+        graph.insert("a", &a_deps);
+        graph.insert("ok_leaf", &leaf_deps);
+        graph.insert("b", &b_deps);
+        graph.insert("c", &c_deps);
+
+        let err = resolve_execution_order(&graph, &s(&["a", "b", "c", "ok_leaf"])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Circular dependency detected: a -> b -> c -> a")
+        );
+    }
 }

@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use crate::dag::sort_by_depends;
+use crate::dag::resolve_execution_order;
 
 /// Global config fields (only for [__config__]).
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -181,37 +181,52 @@ pub(crate) fn resolve_jobs(
     selected_entries: &[String],
 ) -> Result<Vec<EffectiveConfig>> {
     let config_path = config_path.context("Missing --config: please specify a config file")?;
-
     let cfg = load_config(config_path)?;
-    let global = cfg.global.clone();
+    resolve_jobs_from_config(cfg, selected_entries)
+}
 
-    // Build job list based on mode.
-    let mut job_entries: Vec<(String, EntryConfig)> = if !selected_entries.is_empty() {
-        selected_entries
-            .iter()
-            .map(|name| {
-                let entry = cfg
-                    .entries
-                    .get(name)
-                    .cloned()
-                    .with_context(|| format!("Entry `{name}` not found in config file"))?;
-                Ok((name.clone(), entry))
-            })
-            .collect::<Result<_>>()?
+pub(crate) fn resolve_jobs_from_config(
+    cfg: ConfigFile,
+    selected_entries: &[String],
+) -> Result<Vec<EffectiveConfig>> {
+    let requested_set: Option<HashSet<String>> = if !selected_entries.is_empty() {
+        for name in selected_entries {
+            if !cfg.entries.contains_key(name) {
+                bail!("Entry `{name}` not found in config file");
+            }
+        }
+        Some(selected_entries.iter().cloned().collect())
     } else {
         if cfg.entries.is_empty() {
             bail!("No entries found in config file. Add entries like [cn], [global], etc.")
         }
-        cfg.entries.into_iter().collect()
+        None
     };
 
-    // Sort by depends order (topological sort).
-    sort_by_depends(&mut job_entries)?;
+    let roots: Vec<String> = if requested_set.is_some() {
+        let mut seen = HashSet::new();
+        selected_entries
+            .iter()
+            .filter(|name| seen.insert((*name).clone()))
+            .cloned()
+            .collect()
+    } else {
+        cfg.entries.keys().cloned().collect()
+    };
 
-    // Convert to EffectiveConfig.
-    let mut jobs = Vec::with_capacity(job_entries.len());
-    for (name, entry) in job_entries {
-        let job = entry_to_effective(name, &entry, global.as_ref(), true)?;
+    let deps_graph: BTreeMap<&str, &[String]> = cfg
+        .entries
+        .iter()
+        .map(|(name, entry)| (name.as_str(), entry.depends.as_deref().unwrap_or(&[])))
+        .collect();
+
+    let ordered_names = resolve_execution_order(&deps_graph, &roots)?;
+
+    let mut jobs = Vec::with_capacity(ordered_names.len());
+    for name in ordered_names {
+        let entry = &cfg.entries[&name];
+        let should_emit = requested_set.as_ref().is_none_or(|set| set.contains(&name));
+        let job = entry_to_effective(name, entry, cfg.global.as_ref(), should_emit)?;
         jobs.push(job);
     }
 
@@ -368,5 +383,73 @@ bases = ["geolocation-cn"]
 "#;
         let err = toml::from_str::<ConfigFile>(raw).unwrap_err();
         assert!(err.to_string().contains("unknown field `geosite_path`"));
+    }
+
+    #[test]
+    fn resolve_jobs_pulls_in_transitive_dependencies_for_selected_entry() {
+        let raw = r#"
+[__config__]
+input = "dlc.dat"
+
+[base_a]
+bases = ["google"]
+internal = true
+
+[mid_b]
+depends = ["base_a"]
+bases = ["microsoft"]
+output = "mid_b.json"
+
+[top_c]
+depends = ["mid_b"]
+output = "top_c.json"
+
+[unrelated]
+bases = ["private"]
+"#;
+        let cfg: ConfigFile = toml::from_str(raw).unwrap();
+        let jobs =
+            resolve_jobs_from_config(cfg, &["top_c".to_string(), "top_c".to_string()]).unwrap();
+
+        let names: Vec<&str> = jobs.iter().map(|j| j.entry_name.as_str()).collect();
+        assert_eq!(names, vec!["base_a", "mid_b", "top_c"]);
+
+        // Only the explicitly requested entry emits output; transitive dependencies do not.
+        assert_eq!(jobs[0].output, None);
+        assert_eq!(jobs[1].output, None);
+        assert_eq!(jobs[2].output, Some(PathBuf::from("top_c.json")));
+    }
+
+    #[test]
+    fn resolve_jobs_rejects_cycles_and_missing_dependencies() {
+        let self_cycle = r#"
+[__config__]
+input = "dlc.dat"
+
+[a]
+depends = ["a"]
+bases = ["a"]
+"#;
+        let cfg: ConfigFile = toml::from_str(self_cycle).unwrap();
+        let err = resolve_jobs_from_config(cfg, &[]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Circular dependency detected: a -> a")
+        );
+
+        let missing = r#"
+[__config__]
+input = "dlc.dat"
+
+[a]
+depends = ["nonexistent"]
+bases = ["a"]
+"#;
+        let cfg: ConfigFile = toml::from_str(missing).unwrap();
+        let err = resolve_jobs_from_config(cfg, &[]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("depends on non-existent entry `nonexistent`")
+        );
     }
 }
